@@ -53,10 +53,13 @@ type Controller struct {
 	// ClusterListen, when set, makes Serve accept remote runners on this address.
 	ClusterListen string
 	// Labels are this machine's declared labels, on top of the detected ones.
-	Labels    []string
-	cacheDir  string
-	clusterMu sync.Mutex
-	leaseTTL  time.Duration
+	Labels   []string
+	cacheDir string
+	// Watch lists local branches that serve submits when they move.
+	Watch        []string
+	ReportStatus bool
+	clusterMu    sync.Mutex
+	leaseTTL     time.Duration
 }
 
 type Job struct {
@@ -245,6 +248,7 @@ func (controller *Controller) configSnapshot() Config {
 
 func (controller *Controller) migrate() error {
 	_, err := controller.db.Exec(`
+		CREATE TABLE IF NOT EXISTS watches (branch TEXT PRIMARY KEY, sha TEXT NOT NULL, batch TEXT NOT NULL, reported INTEGER NOT NULL);
 		CREATE TABLE IF NOT EXISTS jobs (
 			id INTEGER PRIMARY KEY,
 			batch TEXT NOT NULL,
@@ -1159,6 +1163,13 @@ func (controller *Controller) Serve(ctx context.Context, maxWorkers int, interva
 		}()
 	}
 	go controller.serveRecovery(runContext, interval, errors)
+	if len(controller.Watch) > 0 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			controller.serveWatch(runContext, watchInterval)
+		}()
+	}
 	if controller.ClusterListen != "" {
 		cluster, err := controller.listenCluster(controller.ClusterListen)
 		if err != nil {

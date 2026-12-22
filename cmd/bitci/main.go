@@ -47,6 +47,8 @@ func run(args []string) error {
 	joinFile := flags.String("join", "", "join file written by the coordinator (runner)")
 	runnerName := flags.String("name", "", "runner name, default host name (runner)")
 	labelList := flags.String("labels", "", "comma-separated labels this machine offers, for example browser")
+	watch := flags.String("watch", "", "comma-separated local branches that serve runs when they move")
+	reportStatus := flags.Bool("status", false, "with --watch, post GitHub commit statuses using BITCI_GITHUB_TOKEN")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -158,6 +160,7 @@ func run(args []string) error {
 		defer stop()
 		controller.ClusterListen = *listen
 		controller.Labels = labels
+		controller.Watch, controller.ReportStatus = bitci.SplitPaths(*watch), *reportStatus
 		return controller.Serve(ctx, *maxWorkers, *interval, *socketPath, *httpAddress)
 	case "status":
 		jobs, err := controller.Jobs()

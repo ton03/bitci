@@ -210,6 +210,22 @@ bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-wor
 - Trust: a runner executes whatever the coordinator sends. Anyone with the token
   can read the source of running jobs and report results. Use your own machines.
 
+### Run a branch without GitHub Actions
+
+```sh
+bitci serve --watch main
+```
+
+When a watched local branch moves, BitCI submits the tasks whose `paths` match
+the changed files and cancels unfinished work on the commit it replaced. Push to
+the coordinator's repository from another machine, over SSH, to a branch that is
+not checked out there. Watch only branches you trust: their commits run.
+Task definitions come from the `bitci.json` in the coordinator's checkout, not from
+the pushed commit.
+
+With `--status` and `BITCI_GITHUB_TOKEN` (commit status write access), BitCI
+also posts a `bitci` commit status to the `origin` repository.
+
 ### Keep a runner running
 
 ```sh
