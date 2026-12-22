@@ -30,6 +30,7 @@ type Task struct {
 	Timeout    int               `json:"timeout_seconds"`
 	MaxRetries int               `json:"max_retries"`
 	Requires   []string          `json:"requires,omitempty"`
+	Shards     int               `json:"shards,omitempty"`
 }
 
 func LoadConfig(filename string) (Config, error) {
@@ -104,6 +105,9 @@ func (config Config) Validate() error {
 			if _, ok := config.Tasks[need]; !ok {
 				return fmt.Errorf("task %q needs unknown task %q", name, need)
 			}
+		}
+		if task.Shards < 0 || task.Shards > maxShards {
+			return fmt.Errorf("task %q shards must be between 0 and %d", name, maxShards)
 		}
 		for _, label := range task.Requires {
 			if !validLabel(label) {

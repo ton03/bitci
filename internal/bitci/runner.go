@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,6 +123,8 @@ func (client *runnerClient) openSlot(slot int) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Slots share one cache, so a dependency is downloaded once per machine.
+	controller.cacheDir = filepath.Join(client.options.StateDir, "cache")
 	release, err := controller.acquireOwner()
 	if err != nil {
 		controller.Close()
@@ -257,6 +260,9 @@ func (client *runnerClient) run(ctx context.Context, controller *Controller, job
 		case err == nil && status == http.StatusOK:
 			sent = reply.Offset
 			renewed.Store(started)
+			if reply.Cancel {
+				stop()
+			}
 		case err == nil && status == http.StatusConflict:
 			leaseLost = true
 			stop()
@@ -350,6 +356,13 @@ func (client *runnerClient) queue(ctx context.Context, controller *Controller, j
 	}
 	// Dependencies passed and labels matched on the coordinator.
 	task.Needs, task.Requires = nil, nil
+	if job.Shard > 0 {
+		environment := map[string]string{"BITCI_SHARD": strconv.Itoa(job.Shard), "BITCI_SHARDS": strconv.Itoa(task.Shards)}
+		for name, value := range task.Env {
+			environment[name] = value
+		}
+		task.Env, task.Shards = environment, 0
+	}
 	config := job.Config
 	config.Tasks = map[string]Task{job.Task: task}
 	if err := config.Validate(); err != nil {

@@ -266,3 +266,65 @@ func TestRunnerServiceFilesQuoteArguments(t *testing.T) {
 		t.Error("empty options were accepted")
 	}
 }
+
+func TestShardsSplitAcrossRunnersAndGateDependents(t *testing.T) {
+	controller, _, _ := clusterFixture(t, `["sh","-c","true"]`, time.Minute)
+	config := controller.configSnapshot()
+	config.Tasks = map[string]Task{
+		"split": {Run: []string{"env"}, Shards: 2, Env: map[string]string{"MODCACHE": "${BITCI_CACHE_DIR}/mod"}},
+		"after": {Run: []string{"true"}, Needs: []string{"split"}},
+	}
+	root, relative, err := controller.checkoutLocation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := git(t, root, "rev-parse", "HEAD")
+	jobs, err := controller.submit(context.Background(), config, []string{"after"}, ref, ref, root, relative, nil)
+	if err != nil || len(jobs) != 3 || jobs[0].Shard != 1 || jobs[1].Shard != 2 {
+		t.Fatalf("jobs = %+v, %v", jobs, err)
+	}
+	stop := startRunner(t, controller, "one")
+	defer stop()
+	for _, job := range jobs {
+		waitState(t, controller, job.ID, "passed")
+	}
+	if log := jobLog(t, controller, jobs[1].ID); !strings.Contains(log, "BITCI_SHARD=2\n") || !strings.Contains(log, "BITCI_SHARDS=2\n") || !strings.Contains(log, "/cache/mod\n") {
+		t.Errorf("log = %s", log)
+	}
+}
+
+func TestCancelStopsRunningJobs(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		controller, _, job := clusterFixture(t, `["sleep","30"]`, time.Minute)
+		if remote {
+			defer startRunner(t, controller, "one")()
+		} else {
+			go func() { _, _ = controller.RunOnce(context.Background(), 1) }()
+		}
+		waitState(t, controller, job.ID, "running")
+		if cancelled, err := controller.Cancel(job.ID); err != nil || !cancelled {
+			t.Fatalf("remote=%v cancel = %v, %v", remote, cancelled, err)
+		}
+		waitState(t, controller, job.ID, "cancelled")
+	}
+}
+
+func waitState(t *testing.T, controller *Controller, id int64, state string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		jobs, err := controller.Jobs()
+		if err != nil && !isSQLiteBusy(err) {
+			t.Fatal(err)
+		}
+		for _, job := range jobs {
+			if job.ID == id && job.State == state {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %d did not reach %s: %+v", id, state, jobs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

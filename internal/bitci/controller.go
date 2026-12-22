@@ -54,6 +54,7 @@ type Controller struct {
 	ClusterListen string
 	// Labels are this machine's declared labels, on top of the detected ones.
 	Labels    []string
+	cacheDir  string
 	clusterMu sync.Mutex
 	leaseTTL  time.Duration
 }
@@ -80,6 +81,7 @@ type Job struct {
 	TerminalResult   string `json:"terminal_result,omitempty"`
 	WorkerPID        *int   `json:"worker_pid,omitempty"`
 	Runner           string `json:"runner,omitempty"`
+	Shard            int    `json:"shard,omitempty"`
 	configJSON       string
 	checkoutRoot     string
 	configRelative   string
@@ -333,6 +335,8 @@ func (controller *Controller) migrate() error {
 		{"lease_expires", "INTEGER NOT NULL DEFAULT 0"},
 		{"log_received", "INTEGER NOT NULL DEFAULT 0"},
 		{"lost_runs", "INTEGER NOT NULL DEFAULT 0"},
+		{"shard", "INTEGER NOT NULL DEFAULT 0"},
+		{"cancel_requested", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := controller.addJobColumn(column.name, column.definition); err != nil {
 			return err
@@ -515,33 +519,35 @@ func (controller *Controller) submit(ctx context.Context, config Config, taskNam
 		return nil, err
 	}
 	for _, taskName := range ordered {
-		retry := retries[taskName]
-		if retry.Attempt == 0 {
-			retry.Attempt = 1
-		}
-		createdAt := timestamp()
-		result, err := transaction.Exec(
-			"INSERT INTO jobs(batch, task, ref, submitted_ref, config_json, checkout_root, config_relative, attempt, retry_of, retry_root, prior_exit_code, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, 0), ?, 'queued', ?)",
-			batch, taskName, ref, submittedRef, configJSON, checkoutRoot, configRelative, retry.Attempt, retry.RetryOf, retry.RetryRoot, retry.PriorExitCode, createdAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		id, err := result.LastInsertId()
-		if err != nil {
-			return nil, err
-		}
-		if retry.RetryRoot == 0 {
-			if _, err := transaction.Exec("UPDATE jobs SET retry_root = ? WHERE id = ?", id, id); err != nil {
+		for _, shard := range shardNumbers(config.Tasks[taskName]) {
+			retry := retries[shardKey(taskName, shard)]
+			if retry.Attempt == 0 {
+				retry.Attempt = 1
+			}
+			createdAt := timestamp()
+			result, err := transaction.Exec(
+				"INSERT INTO jobs(batch, task, ref, submitted_ref, config_json, checkout_root, config_relative, attempt, retry_of, retry_root, prior_exit_code, state, created_at, shard) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, 0), ?, 'queued', ?, ?)",
+				batch, taskName, ref, submittedRef, configJSON, checkoutRoot, configRelative, retry.Attempt, retry.RetryOf, retry.RetryRoot, retry.PriorExitCode, createdAt, shard,
+			)
+			if err != nil {
 				return nil, err
 			}
-			retry.RetryRoot = id
+			id, err := result.LastInsertId()
+			if err != nil {
+				return nil, err
+			}
+			if retry.RetryRoot == 0 {
+				if _, err := transaction.Exec("UPDATE jobs SET retry_root = ? WHERE id = ?", id, id); err != nil {
+					return nil, err
+				}
+				retry.RetryRoot = id
+			}
+			job := Job{ID: id, Shard: shard, Batch: batch, Task: taskName, SubmittedRef: submittedRef, Ref: ref, State: "queued", CreatedAt: createdAt, Attempt: retry.Attempt, RetryRoot: retry.RetryRoot, PriorExitCode: retry.PriorExitCode, checkoutRoot: checkoutRoot, configRelative: configRelative}
+			if retry.RetryOf != 0 {
+				job.RetryOf = &retry.RetryOf
+			}
+			jobs = append(jobs, job)
 		}
-		job := Job{ID: id, Batch: batch, Task: taskName, SubmittedRef: submittedRef, Ref: ref, State: "queued", CreatedAt: createdAt, Attempt: retry.Attempt, RetryRoot: retry.RetryRoot, PriorExitCode: retry.PriorExitCode, checkoutRoot: checkoutRoot, configRelative: configRelative}
-		if retry.RetryOf != 0 {
-			job.RetryOf = &retry.RetryOf
-		}
-		jobs = append(jobs, job)
 	}
 	refCreated := false
 	if recordedRef {
@@ -595,6 +601,9 @@ func (controller *Controller) runOnce(ctx context.Context, maxWorkers int) (bool
 	}
 	endActive := controller.markActive(job.ID)
 	defer endActive()
+	ctx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+	go controller.watchCancel(ctx, cancelJob, job.ID)
 	config, task, err := controller.jobConfig(job)
 	if err != nil {
 		return true, controller.finish(job, 127, false)
@@ -656,7 +665,11 @@ func (controller *Controller) runOnce(ctx context.Context, maxWorkers int) (bool
 		code = 126
 	} else {
 		runEnvironment := controller.jobRunEnvironment(job, workDir, worktreeRoot)
-		if isCheckoutSHA(job.Ref) && len(config.Prepare) > 0 {
+		if err := controller.addTaskEnvironment(runEnvironment, job, task); err != nil {
+			fmt.Fprintln(logFile, "BitCI could not create the cache directory:", err)
+			code = 127
+		}
+		if code == 0 && isCheckoutSHA(job.Ref) && len(config.Prepare) > 0 {
 			code = controller.executeCommandForJobWithRunEnvironment(ctx, job.ID, config.Prepare, task.Timeout, logFile, workDir, runEnvironment)
 		}
 		if code == 0 && isCheckoutSHA(job.Ref) {
@@ -2550,6 +2563,9 @@ func (controller *Controller) finish(job Job, code int, cleanupPending bool) err
 	state := "passed"
 	if code != 0 {
 		state = "failed"
+		if controller.cancelRequested(job.ID) {
+			state = "cancelled"
+		}
 	}
 	now := timestamp()
 	result, err := controller.db.Exec(
@@ -2595,7 +2611,7 @@ func appendTerminalLog(path, state string, code int) error {
 }
 
 func (controller *Controller) Jobs() ([]Job, error) {
-	rows, err := controller.db.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(tested_sha, ''), state, created_at, COALESCE(started_at, ''), COALESCE(finished_at, ''), exit_code, COALESCE(log_path, ''), COALESCE(config_json, ''), COALESCE(attempt, 1), retry_of, COALESCE(retry_root, id), prior_exit_code, COALESCE(queue_wait_seconds, 0), COALESCE(duration_seconds, 0), COALESCE(terminal_result, ''), worker_pid, runner FROM jobs ORDER BY id")
+	rows, err := controller.db.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(tested_sha, ''), state, created_at, COALESCE(started_at, ''), COALESCE(finished_at, ''), exit_code, COALESCE(log_path, ''), COALESCE(config_json, ''), COALESCE(attempt, 1), retry_of, COALESCE(retry_root, id), prior_exit_code, COALESCE(queue_wait_seconds, 0), COALESCE(duration_seconds, 0), COALESCE(terminal_result, ''), worker_pid, runner, shard FROM jobs ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -2603,7 +2619,7 @@ func (controller *Controller) Jobs() ([]Job, error) {
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.TestedSHA, &job.State, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ExitCode, &job.LogPath, &job.configJSON, &job.Attempt, &job.RetryOf, &job.RetryRoot, &job.PriorExitCode, &job.QueueWaitSeconds, &job.DurationSeconds, &job.TerminalResult, &job.WorkerPID, &job.Runner); err != nil {
+		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.TestedSHA, &job.State, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ExitCode, &job.LogPath, &job.configJSON, &job.Attempt, &job.RetryOf, &job.RetryRoot, &job.PriorExitCode, &job.QueueWaitSeconds, &job.DurationSeconds, &job.TerminalResult, &job.WorkerPID, &job.Runner, &job.Shard); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -2632,8 +2648,11 @@ func (controller *Controller) CancelContext(ctx context.Context, id int64) (bool
 		return false, err
 	}
 	count, err := result.RowsAffected()
-	if err != nil || count != 1 {
+	if err != nil {
 		return false, err
+	}
+	if count != 1 {
+		return controller.requestCancel(id)
 	}
 	return true, controller.releaseBatchRefContext(ctx, batch, checkoutRoot)
 }
@@ -2686,18 +2705,19 @@ func (controller *Controller) RetryContext(ctx context.Context, id int64) ([]Job
 		exitCode *int
 	}
 	historyByTask := map[string]history{}
-	rows, err := controller.db.Query("SELECT id, task, COALESCE(attempt, 1), COALESCE(retry_root, id), exit_code FROM jobs WHERE batch = ?", batch)
+	rows, err := controller.db.Query("SELECT id, task, shard, COALESCE(attempt, 1), COALESCE(retry_root, id), exit_code FROM jobs WHERE batch = ?", batch)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var item history
 		var name string
-		if err := rows.Scan(&item.id, &name, &item.attempt, &item.root, &item.exitCode); err != nil {
+		var shard int
+		if err := rows.Scan(&item.id, &name, &shard, &item.attempt, &item.root, &item.exitCode); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		historyByTask[name] = item
+		historyByTask[shardKey(name, shard)] = item
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -2708,22 +2728,24 @@ func (controller *Controller) RetryContext(ctx context.Context, id int64) ([]Job
 	}
 	retries := make(map[string]retryInfo, len(ordered))
 	for _, name := range ordered {
-		item, ok := historyByTask[name]
-		if !ok {
-			return nil, fmt.Errorf("retry history lacks task %q", name)
+		for _, shard := range shardNumbers(config.Tasks[name]) {
+			item, ok := historyByTask[shardKey(name, shard)]
+			if !ok {
+				return nil, fmt.Errorf("retry history lacks task %q", name)
+			}
+			var latest history
+			var latestState string
+			if err := controller.db.QueryRow("SELECT id, COALESCE(attempt, 1), exit_code, state FROM jobs WHERE COALESCE(retry_root, id) = ? ORDER BY COALESCE(attempt, 1) DESC, id DESC LIMIT 1", item.root).Scan(&latest.id, &latest.attempt, &latest.exitCode, &latestState); err != nil {
+				return nil, err
+			}
+			if latestState == "queued" || latestState == "running" {
+				return nil, fmt.Errorf("task %q already has a pending retry", name)
+			}
+			if config.Tasks[name].MaxRetries > 0 && latest.attempt > config.Tasks[name].MaxRetries {
+				return nil, fmt.Errorf("task %q reached max_retries %d", name, config.Tasks[name].MaxRetries)
+			}
+			retries[shardKey(name, shard)] = retryInfo{Attempt: latest.attempt + 1, RetryOf: latest.id, RetryRoot: item.root, PriorExitCode: latest.exitCode}
 		}
-		var latest history
-		var latestState string
-		if err := controller.db.QueryRow("SELECT id, COALESCE(attempt, 1), exit_code, state FROM jobs WHERE COALESCE(retry_root, id) = ? ORDER BY COALESCE(attempt, 1) DESC, id DESC LIMIT 1", item.root).Scan(&latest.id, &latest.attempt, &latest.exitCode, &latestState); err != nil {
-			return nil, err
-		}
-		if latestState == "queued" || latestState == "running" {
-			return nil, fmt.Errorf("task %q already has a pending retry", name)
-		}
-		if config.Tasks[name].MaxRetries > 0 && latest.attempt > config.Tasks[name].MaxRetries {
-			return nil, fmt.Errorf("task %q reached max_retries %d", name, config.Tasks[name].MaxRetries)
-		}
-		retries[name] = retryInfo{Attempt: latest.attempt + 1, RetryOf: latest.id, RetryRoot: item.root, PriorExitCode: latest.exitCode}
 	}
 	return controller.submit(ctx, config, []string{task}, ref, submittedRef, checkoutRoot, configRelative, retries)
 }

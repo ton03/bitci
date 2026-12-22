@@ -144,7 +144,7 @@ func addRunTools(server *mcp.Server, call func(string, any, any) error) {
 		}
 		return nil, result, nil
 	})
-	mcp.AddTool(server, &mcp.Tool{Name: "cancel", Description: "Cancel one queued BitCI job."}, func(_ context.Context, _ *mcp.CallToolRequest, input MCPJobInput) (*mcp.CallToolResult, map[string]bool, error) {
+	mcp.AddTool(server, &mcp.Tool{Name: "cancel", Description: "Cancel one queued or running BitCI job."}, func(_ context.Context, _ *mcp.CallToolRequest, input MCPJobInput) (*mcp.CallToolResult, map[string]bool, error) {
 		var result map[string]bool
 		if err := call("cancel", JobParams{ID: input.ID}, &result); err != nil {
 			return nil, nil, err

@@ -56,7 +56,7 @@ func (controller *Controller) claimFor(ctx context.Context, host runnerHost) (Jo
 	if active >= host.Slots {
 		return Job{}, false, nil
 	}
-	rows, err := transaction.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(config_json, ''), COALESCE(checkout_root, ''), COALESCE(config_relative, ''), state FROM jobs WHERE state = 'queued' ORDER BY id")
+	rows, err := transaction.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(config_json, ''), COALESCE(checkout_root, ''), COALESCE(config_relative, ''), state, shard FROM jobs WHERE state = 'queued' ORDER BY id")
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -64,7 +64,7 @@ func (controller *Controller) claimFor(ctx context.Context, host runnerHost) (Jo
 	changed := false
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.configJSON, &job.checkoutRoot, &job.configRelative, &job.State); err != nil {
+		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.configJSON, &job.checkoutRoot, &job.configRelative, &job.State, &job.Shard); err != nil {
 			return Job{}, false, err
 		}
 		config, task, err := controller.jobConfig(job)
@@ -206,15 +206,16 @@ func (controller *Controller) removeBatchRefIfOwned(job Job) error {
 
 func (controller *Controller) ready(transaction *sql.Tx, job Job, task Task) (bool, bool, error) {
 	for _, need := range task.Needs {
-		var state string
-		err := transaction.QueryRow("SELECT state FROM jobs WHERE batch = ? AND task = ?", job.Batch, need).Scan(&state)
+		// A sharded task has passed only when every shard has.
+		var total, passed, broken int
+		err := transaction.QueryRow("SELECT COUNT(*), COALESCE(SUM(state = 'passed'), 0), COALESCE(SUM(state IN ('failed', 'cancelled')), 0) FROM jobs WHERE batch = ? AND task = ?", job.Batch, need).Scan(&total, &passed, &broken)
 		if err != nil {
 			return false, false, err
 		}
-		if state == "failed" || state == "cancelled" {
+		if broken > 0 {
 			return false, true, nil
 		}
-		if state != "passed" {
+		if total == 0 || passed != total {
 			return false, false, nil
 		}
 	}

@@ -175,7 +175,7 @@ func run(args []string) error {
 			return err
 		}
 		if !cancelled {
-			return fmt.Errorf("job %d is not queued", id)
+			return fmt.Errorf("job %d is not queued or running", id)
 		}
 		return printValue(map[string]any{"id": id, "state": "cancelled"}, *jsonOutput)
 	case "retry":

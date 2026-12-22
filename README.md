@@ -132,7 +132,7 @@ human CLI --> local queue and logs
 automatically. Status records each attempt, prior exit code, queue wait,
 duration, and terminal result.
 
-`cancel` affects queued work only. Retry only after reading logs. Never print
+`cancel` stops queued and running work. Retry only after reading logs. Never print
 secrets from tasks.
 
 If a running task process disappears, `serve` marks the job failed after a
@@ -196,7 +196,15 @@ bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-wor
   `runner`. A job no machine can take stays queued.
 - A runner takes no new job while its load is above 1.5 per CPU, or its free
   disk is under `min_free_bytes`.
-- A job that fails on its own stays failed. Only lost or unrunnable runs requeue.
+- `"shards": 4` turns one task into four jobs that any machine can take. Each
+  gets `BITCI_SHARD` (1 to 4) and `BITCI_SHARDS`. A task that needs it waits for
+  all four.
+- Every job gets `BITCI_CACHE_DIR`, one directory per machine. Point tools at it
+  from a task's `env`, for example `"GOMODCACHE": "${BITCI_CACHE_DIR}/go"`;
+  `prepare` sees those variables too. BitCI never prunes it.
+- `bitci cancel JOB` also stops a running job, on any machine.
+- Only a lost machine or a run that could not start is retried, at most three
+  times. A job that fails on its own stays failed.
 - `--max-workers` and resource limits count per machine. `--max-workers 0` makes
   the coordinator run nothing itself.
 - Trust: a runner executes whatever the coordinator sends. Anyone with the token

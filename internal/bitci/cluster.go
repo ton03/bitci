@@ -52,6 +52,7 @@ type claimRequest struct {
 }
 
 type claimResponse struct {
+	Shard          int           `json:"shard,omitempty"`
 	ID             int64         `json:"id"`
 	Batch          string        `json:"batch"`
 	Task           string        `json:"task"`
@@ -72,6 +73,7 @@ type beatRequest struct {
 
 type beatResponse struct {
 	Offset int64 `json:"offset"`
+	Cancel bool  `json:"cancel,omitempty"`
 }
 
 type doneRequest struct {
@@ -270,11 +272,11 @@ func (server *clusterServer) handler() http.Handler {
 		if !readJSON(response, request, &input) {
 			return
 		}
-		offset, err := server.controller.beat(input)
+		reply, err := server.controller.beat(input)
 		if writeClusterError(response, err) {
 			return
 		}
-		_ = json.NewEncoder(response).Encode(beatResponse{Offset: offset})
+		_ = json.NewEncoder(response).Encode(reply)
 	})
 	mux.HandleFunc("POST /v1/done", func(response http.ResponseWriter, request *http.Request) {
 		var input doneRequest
@@ -387,7 +389,7 @@ func (controller *Controller) claimRemote(ctx context.Context, request claimRequ
 		return nil, err
 	}
 	return &claimResponse{
-		ID: job.ID, Batch: job.Batch, Task: job.Task, Ref: job.Ref, SubmittedRef: job.SubmittedRef,
+		ID: job.ID, Shard: job.Shard, Batch: job.Batch, Task: job.Task, Ref: job.Ref, SubmittedRef: job.SubmittedRef,
 		ConfigRelative: job.configRelative, Config: config, Lease: lease, TTL: controller.ttl(),
 	}, nil
 }
@@ -400,31 +402,31 @@ func validRunnerName(name string) bool {
 }
 
 // beat renews a lease and appends the runner's next log bytes.
-func (controller *Controller) beat(request beatRequest) (int64, error) {
+func (controller *Controller) beat(request beatRequest) (beatResponse, error) {
 	controller.clusterMu.Lock()
 	defer controller.clusterMu.Unlock()
 	var path string
 	var received int64
 	err := controller.db.QueryRow("SELECT COALESCE(log_path, ''), log_received FROM jobs WHERE id = ? AND state = 'running' AND lease_token = ? AND lease_token != ''", request.ID, request.Lease).Scan(&path, &received)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errLeaseLost
+		return beatResponse{}, errLeaseLost
 	}
 	if err != nil {
-		return 0, err
+		return beatResponse{}, err
 	}
 	if request.Offset == received && len(request.Log) > 0 {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return 0, err
+			return beatResponse{}, err
 		}
 		_, writeErr := file.Write(request.Log)
 		if err := errors.Join(writeErr, file.Close()); err != nil {
-			return 0, err
+			return beatResponse{}, err
 		}
 		received += int64(len(request.Log))
 	}
 	_, err = controller.db.Exec("UPDATE jobs SET log_received = ?, lease_expires = ? WHERE id = ?", received, time.Now().Add(controller.ttl()).UnixMilli(), request.ID)
-	return received, err
+	return beatResponse{Offset: received, Cancel: controller.cancelRequested(request.ID)}, err
 }
 
 // remoteDone records a result only from the current lease holder, so a runner
@@ -441,10 +443,13 @@ func (controller *Controller) remoteDone(request doneRequest) error {
 	if err != nil {
 		return err
 	}
-	if request.Lost {
+	if request.Lost && !controller.cancelRequested(job.ID) {
 		return controller.loseRun(job, lostRuns)
 	}
 	code := request.Code
+	if code == 0 && request.Lost {
+		code = cancelledCode
+	}
 	if code == 0 && !strings.EqualFold(request.TestedSHA, job.Ref) {
 		code = 126
 	}
@@ -492,6 +497,12 @@ func (controller *Controller) loseRun(job Job, lostRuns int) error {
 			fmt.Fprintf(file, "BitCI lost the runner for this run (%s of %s)\n", strconv.Itoa(lostRuns+1), strconv.Itoa(maxLostRuns))
 			_ = file.Close()
 		}
+	}
+	if controller.cancelRequested(job.ID) {
+		if _, err := controller.db.Exec("UPDATE jobs SET lease_token = '' WHERE id = ?", job.ID); err != nil {
+			return err
+		}
+		return controller.finish(job, cancelledCode, false)
 	}
 	if lostRuns+1 >= maxLostRuns {
 		if _, err := controller.db.Exec("UPDATE jobs SET lease_token = '', lost_runs = ? WHERE id = ?", lostRuns+1, job.ID); err != nil {
