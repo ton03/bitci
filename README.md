@@ -202,6 +202,20 @@ bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-wor
 - Trust: a runner executes whatever the coordinator sends. Anyone with the token
   can read the source of running jobs and report results. Use your own machines.
 
+### Keep a runner running
+
+```sh
+bitci runner-start --join join.json --state-dir ~/bitci-runner --name desktop --max-workers 2
+bitci runner-status
+bitci runner-stop
+```
+
+This installs one user service: `launchd` on macOS, a `systemd` user unit on
+Linux. It records your current `PATH`. On WSL, enable systemd in
+`/etc/wsl.conf`, and run `loginctl enable-linger` so the runner survives logout.
+WSL itself stops when Windows shuts it down; the coordinator then requeues its
+jobs.
+
 ## Keep it running on macOS
 
 Install BitCI once in a permanent location. Use `go install` above, or keep a

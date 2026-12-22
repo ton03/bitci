@@ -5,6 +5,7 @@
 - Coordinator and remote runners over TLS with a shared token.
 - Exact-commit source delivery to runners without GitHub.
 - Task `requires` labels, per-machine slots and resource limits, load guard.
+- `runner-start` user service for macOS (launchd) and Linux (systemd).
 - Job leases: lost runners are detected, jobs requeued, stale results refused.
 
 ## 0.0.1-alpha.1

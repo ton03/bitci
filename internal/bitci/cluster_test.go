@@ -253,3 +253,16 @@ func TestLabelAndLoadParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerServiceFilesQuoteArguments(t *testing.T) {
+	service := runnerService{argv: []string{"/opt/bit ci/bitci", "runner", "--name", `a"%$<`}, path: "/usr/bin:/bin", log: "/tmp/runner.log"}
+	if unit := service.systemdUnit(); !strings.Contains(unit, `ExecStart="/opt/bit ci/bitci" "runner" "--name" "a\"%%$$<"`) {
+		t.Errorf("unit = %s", unit)
+	}
+	if plist := service.plist(); !strings.Contains(plist, `<string>a&#34;%$&lt;</string>`) {
+		t.Errorf("plist = %s", plist)
+	}
+	if _, err := newRunnerService(RunnerOptions{}); err == nil {
+		t.Error("empty options were accepted")
+	}
+}

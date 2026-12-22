@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,7 +25,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("use version, validate, plan, submit, worker, serve, start, stop, service, status, cancel, retry, recover, logs, doctor, mcp, runner, stage-pr, stage-branch, or stage-main")
+		return fmt.Errorf("use version, validate, plan, submit, worker, serve, start, stop, service, status, cancel, retry, recover, logs, doctor, mcp, runner, runner-start, runner-stop, runner-status, stage-pr, stage-branch, or stage-main")
 	}
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -86,6 +87,14 @@ func run(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return bitci.RunRunner(ctx, bitci.RunnerOptions{JoinFile: *joinFile, StateDir: *stateDir, Name: *runnerName, Slots: *maxWorkers, Interval: *interval, Labels: labels})
+	}
+	if action, ok := strings.CutPrefix(command, "runner-"); ok {
+		result, err := bitci.RunnerService(action, bitci.RunnerOptions{JoinFile: *joinFile, StateDir: *stateDir, Name: *runnerName, Slots: *maxWorkers, Labels: labels})
+		if err != nil {
+			return err
+		}
+		fmt.Println(result)
+		return nil
 	}
 	var controller *bitci.Controller
 	if command == "status" {
