@@ -35,6 +35,8 @@ unfixed findings. Copilot comments do not satisfy required approval rules.
 
 ## Product boundary
 
-BitCI owns local task queueing, resource leases, logs, and safe reporting.
-Keep UI server-rendered. Keep MCP local and read-first. Do not build hosted
-execution, workflow language, remote workers, or a plugin system without need.
+BitCI owns task queueing, resource leases, logs, and safe reporting across one
+coordinator and the owner's own runners. Runners connect out; never open an
+unauthenticated or public port. Keep UI server-rendered. Keep MCP local and
+read-first. Do not build hosted execution, a workflow language, or a plugin
+system without need.

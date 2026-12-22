@@ -49,6 +49,11 @@ type Controller struct {
 	activeMu       sync.Mutex
 	activeJobs     map[int64]struct{}
 	retryMu        sync.Mutex
+
+	// ClusterListen, when set, makes Serve accept remote runners on this address.
+	ClusterListen string
+	clusterMu     sync.Mutex
+	leaseTTL      time.Duration
 }
 
 type Job struct {
@@ -72,6 +77,7 @@ type Job struct {
 	DurationSeconds  int    `json:"duration_seconds"`
 	TerminalResult   string `json:"terminal_result,omitempty"`
 	WorkerPID        *int   `json:"worker_pid,omitempty"`
+	Runner           string `json:"runner,omitempty"`
 	configJSON       string
 	checkoutRoot     string
 	configRelative   string
@@ -320,6 +326,11 @@ func (controller *Controller) migrate() error {
 		{"duration_seconds", "INTEGER NOT NULL DEFAULT 0"},
 		{"terminal_result", "TEXT"},
 		{"worker_pid", "INTEGER"},
+		{"runner", "TEXT NOT NULL DEFAULT ''"},
+		{"lease_token", "TEXT NOT NULL DEFAULT ''"},
+		{"lease_expires", "INTEGER NOT NULL DEFAULT 0"},
+		{"log_received", "INTEGER NOT NULL DEFAULT 0"},
+		{"lost_runs", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := controller.addJobColumn(column.name, column.definition); err != nil {
 			return err
@@ -1078,8 +1089,8 @@ func timestamp() string {
 }
 
 func (controller *Controller) Serve(ctx context.Context, maxWorkers int, interval time.Duration, socketPath string, httpAddresses ...string) error {
-	if maxWorkers < 1 {
-		return fmt.Errorf("max-workers must be positive")
+	if maxWorkers < 0 || (maxWorkers == 0 && controller.ClusterListen == "") {
+		return fmt.Errorf("max-workers must be positive, or zero with a runner listen address")
 	}
 	if len(httpAddresses) > 1 {
 		return fmt.Errorf("serve accepts at most one dashboard address")
@@ -1133,6 +1144,20 @@ func (controller *Controller) Serve(ctx context.Context, maxWorkers int, interva
 		}()
 	}
 	go controller.serveRecovery(runContext, interval, errors)
+	if controller.ClusterListen != "" {
+		cluster, err := controller.listenCluster(controller.ClusterListen)
+		if err != nil {
+			cancel()
+			return err
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			if err := cluster.serve(runContext); err != nil {
+				errors <- err
+			}
+		}()
+	}
 	for worker := 0; worker < maxWorkers; worker++ {
 		workers.Add(1)
 		go func() {
@@ -1199,7 +1224,7 @@ func recoveryInterval(interval time.Duration) time.Duration {
 // RecoverOrphaned fails running jobs whose recorded task process no longer exists.
 // It never kills a process and leaves live jobs untouched.
 func (controller *Controller) RecoverOrphaned() (int, error) {
-	rows, err := controller.db.Query("SELECT id, batch, ref, COALESCE(checkout_root, ''), worker_pid, COALESCE(started_at, '') FROM jobs WHERE state = 'running'")
+	rows, err := controller.db.Query("SELECT id, batch, ref, COALESCE(checkout_root, ''), worker_pid, COALESCE(started_at, '') FROM jobs WHERE state = 'running' AND runner = ''")
 	if err != nil {
 		return 0, err
 	}
@@ -1240,9 +1265,9 @@ func (controller *Controller) RecoverOrphaned() (int, error) {
 // RecoverJob fails one running job only when its recorded task process is gone.
 func (controller *Controller) RecoverJob(id int64) (bool, error) {
 	var job Job
-	if err := controller.db.QueryRow("SELECT id, batch, ref, COALESCE(checkout_root, ''), worker_pid, COALESCE(started_at, '') FROM jobs WHERE id = ? AND state = 'running'", id).Scan(&job.ID, &job.Batch, &job.Ref, &job.checkoutRoot, &job.WorkerPID, &job.startedAt); err != nil {
+	if err := controller.db.QueryRow("SELECT id, batch, ref, COALESCE(checkout_root, ''), worker_pid, COALESCE(started_at, '') FROM jobs WHERE id = ? AND state = 'running' AND runner = ''", id).Scan(&job.ID, &job.Batch, &job.Ref, &job.checkoutRoot, &job.WorkerPID, &job.startedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, fmt.Errorf("job %d is not running", id)
+			return false, fmt.Errorf("job %d is not running on this machine", id)
 		}
 		return false, err
 	}
@@ -1508,7 +1533,7 @@ func (controller *Controller) RecoverInterrupted() error {
 		return err
 	}
 	defer transaction.Rollback()
-	rows, err := transaction.Query("SELECT id, batch, ref, COALESCE(checkout_root, ''), state, cleanup_pending FROM jobs WHERE state = 'running' OR cleanup_pending = 1")
+	rows, err := transaction.Query("SELECT id, batch, ref, COALESCE(checkout_root, ''), state, cleanup_pending FROM jobs WHERE (state = 'running' AND runner = '') OR cleanup_pending = 1")
 	if err != nil {
 		return err
 	}
@@ -1532,13 +1557,13 @@ func (controller *Controller) RecoverInterrupted() error {
 		return err
 	}
 	now := timestamp()
-	if _, err := transaction.Exec("UPDATE jobs SET state = 'cancelled', finished_at = ?, queue_wait_seconds = MAX(0, CAST(strftime('%s', ?) - strftime('%s', created_at) AS INTEGER)), duration_seconds = 0, terminal_result = 'cancelled' WHERE state = 'queued' AND batch IN (SELECT DISTINCT batch FROM jobs WHERE state = 'running')", now, now); err != nil {
+	if _, err := transaction.Exec("UPDATE jobs SET state = 'cancelled', finished_at = ?, queue_wait_seconds = MAX(0, CAST(strftime('%s', ?) - strftime('%s', created_at) AS INTEGER)), duration_seconds = 0, terminal_result = 'cancelled' WHERE state = 'queued' AND batch IN (SELECT DISTINCT batch FROM jobs WHERE state = 'running' AND runner = '')", now, now); err != nil {
 		return err
 	}
-	if _, err := transaction.Exec("DELETE FROM leases WHERE job_id IN (SELECT id FROM jobs WHERE state = 'running')"); err != nil {
+	if _, err := transaction.Exec("DELETE FROM leases WHERE job_id IN (SELECT id FROM jobs WHERE state = 'running' AND runner = '')"); err != nil {
 		return err
 	}
-	if _, err := transaction.Exec("UPDATE jobs SET state = 'failed', finished_at = ?, exit_code = 125, duration_seconds = CASE WHEN started_at IS NULL THEN 0 ELSE MAX(0, CAST(strftime('%s', ?) - strftime('%s', started_at) AS INTEGER)) END, terminal_result = 'failed' WHERE state = 'running'", now, now); err != nil {
+	if _, err := transaction.Exec("UPDATE jobs SET state = 'failed', finished_at = ?, exit_code = 125, duration_seconds = CASE WHEN started_at IS NULL THEN 0 ELSE MAX(0, CAST(strftime('%s', ?) - strftime('%s', started_at) AS INTEGER)) END, terminal_result = 'failed' WHERE state = 'running' AND runner = ''", now, now); err != nil {
 		return err
 	}
 	for _, job := range interrupted {
@@ -1766,260 +1791,6 @@ func (controller *Controller) removeJobWorktree(id int64, _ string) error {
 		return fmt.Errorf("refuse to remove job worktree with changed Git metadata: %w", err)
 	}
 	return os.RemoveAll(path)
-}
-
-func (controller *Controller) claim(maxWorkers int) (Job, bool, error) {
-	return controller.claimContext(context.Background(), maxWorkers)
-}
-
-func (controller *Controller) claimContext(ctx context.Context, maxWorkers int) (Job, bool, error) {
-	releaseStage, err := controller.acquireStageLock(ctx)
-	if err != nil {
-		return Job{}, false, fmt.Errorf("lock checkout for claim: %w", err)
-	}
-	defer releaseStage()
-	if maxWorkers < 1 {
-		return Job{}, false, fmt.Errorf("max-workers must be positive")
-	}
-	transaction, err := controller.db.Begin()
-	if err != nil {
-		return Job{}, false, err
-	}
-	defer transaction.Rollback()
-	var pinned *Job
-	pinnedCreated := false
-	committed := false
-	defer func() {
-		if pinned != nil && pinnedCreated && !committed {
-			_ = controller.removeBatchRefIfOwned(*pinned)
-		}
-	}()
-	var active int
-	if err := transaction.QueryRow("SELECT COUNT(*) FROM jobs WHERE state = 'running'").Scan(&active); err != nil {
-		return Job{}, false, err
-	}
-	if active >= maxWorkers {
-		return Job{}, false, nil
-	}
-	rows, err := transaction.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(config_json, ''), COALESCE(checkout_root, ''), COALESCE(config_relative, ''), state FROM jobs WHERE state = 'queued' ORDER BY id")
-	if err != nil {
-		return Job{}, false, err
-	}
-	defer rows.Close()
-	changed := false
-	for rows.Next() {
-		var job Job
-		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.configJSON, &job.checkoutRoot, &job.configRelative, &job.State); err != nil {
-			return Job{}, false, err
-		}
-		config, task, err := controller.jobConfig(job)
-		if err != nil {
-			if _, updateErr := transaction.Exec("UPDATE jobs SET state = 'failed', finished_at = ?, exit_code = 127, terminal_result = 'failed' WHERE id = ?", timestamp(), job.ID); updateErr != nil {
-				return Job{}, false, updateErr
-			}
-			changed = true
-			continue
-		}
-		if err := controller.diskOK(config.MinFreeBytes); err != nil {
-			return Job{}, false, err
-		}
-		ready, blocked, err := controller.ready(transaction, job, task)
-		if err != nil {
-			return Job{}, false, err
-		}
-		if blocked {
-			if _, err := transaction.Exec("UPDATE jobs SET state = 'cancelled', finished_at = ?, terminal_result = 'cancelled' WHERE id = ?", timestamp(), job.ID); err != nil {
-				return Job{}, false, err
-			}
-			changed = true
-			continue
-		}
-		if !ready {
-			continue
-		}
-		if free, err := controller.resourcesFree(transaction, task, config); err != nil || !free {
-			if err != nil {
-				return Job{}, false, err
-			}
-			continue
-		}
-		if isCheckoutSHA(job.Ref) {
-			created, err := controller.pinClaimedJob(ctx, transaction, &job)
-			if err != nil {
-				return Job{}, false, err
-			}
-			pinnedJob := job
-			pinned = &pinnedJob
-			pinnedCreated = created
-		}
-		now := timestamp()
-		if _, err := transaction.Exec("UPDATE jobs SET state = 'running', started_at = ?, queue_wait_seconds = MAX(0, CAST(strftime('%s', ?) - strftime('%s', created_at) AS INTEGER)) WHERE id = ?", now, now, job.ID); err != nil {
-			return Job{}, false, err
-		}
-		for _, resource := range task.Resources {
-			if _, err := transaction.Exec("INSERT INTO leases(resource, job_id) VALUES (?, ?)", resource, job.ID); err != nil {
-				return Job{}, false, err
-			}
-		}
-		job.State = "running"
-		if err := rows.Close(); err != nil {
-			return Job{}, false, err
-		}
-		if err := transaction.Commit(); err != nil {
-			return Job{}, false, err
-		}
-		committed = true
-		return job, true, nil
-	}
-	if err := rows.Err(); err != nil {
-		return Job{}, false, err
-	}
-	if changed {
-		if err := transaction.Commit(); err != nil {
-			return Job{}, false, err
-		}
-		return Job{}, false, controller.releaseFinishedBatchRefsUnlocked()
-	}
-	return Job{}, false, nil
-}
-
-func (controller *Controller) pinClaimedJob(ctx context.Context, transaction *sql.Tx, job *Job) (bool, error) {
-	if job.checkoutRoot == "" {
-		root, relative, err := controller.checkoutLocation()
-		if err != nil {
-			return false, fmt.Errorf("find checkout for recorded SHA: %w", err)
-		}
-		job.checkoutRoot, job.configRelative = root, relative
-		if _, err := transaction.Exec("UPDATE jobs SET checkout_root = ?, config_relative = ? WHERE batch = ?", root, relative, job.Batch); err != nil {
-			return false, err
-		}
-	}
-	job.Ref = strings.ToLower(job.Ref)
-	created := false
-	var existing string
-	if err := transaction.QueryRow("SELECT ref FROM batch_refs WHERE batch = ?", job.Batch).Scan(&existing); err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return false, err
-		}
-		created = true
-	} else if !strings.EqualFold(existing, job.Ref) {
-		return false, fmt.Errorf("batch %s has unexpected recorded ref", job.Batch)
-	}
-	actual, err := gitAt(ctx, job.checkoutRoot, "rev-parse", "--verify", batchRef(job.Batch)+"^{commit}")
-	if err == nil {
-		if !strings.EqualFold(strings.TrimSpace(actual), job.Ref) {
-			return false, fmt.Errorf("batch %s ref changed unexpectedly", job.Batch)
-		}
-	} else {
-		created = true
-	}
-	if _, err := transaction.Exec("INSERT OR REPLACE INTO batch_refs(batch, checkout_root, ref) VALUES (?, ?, ?)", job.Batch, job.checkoutRoot, job.Ref); err != nil {
-		return false, err
-	}
-	if _, err := gitAt(ctx, job.checkoutRoot, "update-ref", batchRef(job.Batch), job.Ref); err != nil {
-		return false, fmt.Errorf("pin recorded checkout SHA: %w", err)
-	}
-	return created, nil
-}
-
-func (controller *Controller) removeBatchRefIfOwned(job Job) error {
-	var protected int
-	if err := controller.db.QueryRow("SELECT COUNT(*) FROM jobs WHERE batch = ? AND (state IN ('queued', 'running') OR cleanup_pending = 1)", job.Batch).Scan(&protected); err != nil || protected != 0 {
-		return err
-	}
-	actual, err := gitAt(context.Background(), job.checkoutRoot, "rev-parse", "--verify", batchRef(job.Batch)+"^{commit}")
-	if err != nil || !strings.EqualFold(strings.TrimSpace(actual), job.Ref) {
-		return nil
-	}
-	_, err = gitAt(context.Background(), job.checkoutRoot, "update-ref", "-d", batchRef(job.Batch))
-	return err
-}
-
-func (controller *Controller) ready(transaction *sql.Tx, job Job, task Task) (bool, bool, error) {
-	for _, need := range task.Needs {
-		var state string
-		err := transaction.QueryRow("SELECT state FROM jobs WHERE batch = ? AND task = ?", job.Batch, need).Scan(&state)
-		if err != nil {
-			return false, false, err
-		}
-		if state == "failed" || state == "cancelled" {
-			return false, true, nil
-		}
-		if state != "passed" {
-			return false, false, nil
-		}
-	}
-	return true, false, nil
-}
-
-func (controller *Controller) resourcesFree(transaction *sql.Tx, task Task, config Config) (bool, error) {
-	snapshots := map[string]Config{}
-	for _, resource := range task.Resources {
-		rows, err := transaction.Query("SELECT COALESCE(jobs.config_json, '') FROM leases JOIN jobs ON jobs.id = leases.job_id WHERE leases.resource = ?", resource)
-		if err != nil {
-			return false, err
-		}
-		limit := config.Resources[resource]
-		held := 0
-		for rows.Next() {
-			var snapshot string
-			if err := rows.Scan(&snapshot); err != nil {
-				rows.Close()
-				return false, err
-			}
-			held++
-			leaseConfig, ok := snapshots[snapshot]
-			if !ok {
-				var err error
-				leaseConfig, err = controller.snapshotConfig(snapshot)
-				if err != nil {
-					rows.Close()
-					return false, err
-				}
-				snapshots[snapshot] = leaseConfig
-			}
-			if leaseConfig.Resources[resource] < limit {
-				limit = leaseConfig.Resources[resource]
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return false, err
-		}
-		if err := rows.Close(); err != nil {
-			return false, err
-		}
-		if held >= limit {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-func (controller *Controller) jobConfig(job Job) (Config, Task, error) {
-	config, err := controller.snapshotConfig(job.configJSON)
-	if err != nil {
-		return Config{}, Task{}, err
-	}
-	task, ok := config.Tasks[job.Task]
-	if !ok {
-		return Config{}, Task{}, fmt.Errorf("queued job references unknown task %q", job.Task)
-	}
-	return config, task, nil
-}
-
-func (controller *Controller) snapshotConfig(snapshot string) (Config, error) {
-	if snapshot == "" {
-		return controller.configSnapshot(), nil
-	}
-	var config Config
-	if err := json.Unmarshal([]byte(snapshot), &config); err != nil {
-		return Config{}, fmt.Errorf("decode queued job configuration: %w", err)
-	}
-	if err := config.Validate(); err != nil {
-		return Config{}, fmt.Errorf("validate queued job configuration: %w", err)
-	}
-	return config, nil
 }
 
 func (controller *Controller) isCheckoutExecutable(command, checkoutRoot, worktreeRoot, workDir string, environment []string) bool {
@@ -2822,7 +2593,7 @@ func appendTerminalLog(path, state string, code int) error {
 }
 
 func (controller *Controller) Jobs() ([]Job, error) {
-	rows, err := controller.db.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(tested_sha, ''), state, created_at, COALESCE(started_at, ''), COALESCE(finished_at, ''), exit_code, COALESCE(log_path, ''), COALESCE(config_json, ''), COALESCE(attempt, 1), retry_of, COALESCE(retry_root, id), prior_exit_code, COALESCE(queue_wait_seconds, 0), COALESCE(duration_seconds, 0), COALESCE(terminal_result, ''), worker_pid FROM jobs ORDER BY id")
+	rows, err := controller.db.Query("SELECT id, batch, task, COALESCE(submitted_ref, ''), ref, COALESCE(tested_sha, ''), state, created_at, COALESCE(started_at, ''), COALESCE(finished_at, ''), exit_code, COALESCE(log_path, ''), COALESCE(config_json, ''), COALESCE(attempt, 1), retry_of, COALESCE(retry_root, id), prior_exit_code, COALESCE(queue_wait_seconds, 0), COALESCE(duration_seconds, 0), COALESCE(terminal_result, ''), worker_pid, runner FROM jobs ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -2830,7 +2601,7 @@ func (controller *Controller) Jobs() ([]Job, error) {
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.TestedSHA, &job.State, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ExitCode, &job.LogPath, &job.configJSON, &job.Attempt, &job.RetryOf, &job.RetryRoot, &job.PriorExitCode, &job.QueueWaitSeconds, &job.DurationSeconds, &job.TerminalResult, &job.WorkerPID); err != nil {
+		if err := rows.Scan(&job.ID, &job.Batch, &job.Task, &job.SubmittedRef, &job.Ref, &job.TestedSHA, &job.State, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ExitCode, &job.LogPath, &job.configJSON, &job.Attempt, &job.RetryOf, &job.RetryRoot, &job.PriorExitCode, &job.QueueWaitSeconds, &job.DurationSeconds, &job.TerminalResult, &job.WorkerPID, &job.Runner); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -3176,11 +2947,10 @@ func (controller *Controller) diskOK(minFreeBytes uint64) error {
 	if minFreeBytes == 0 {
 		return nil
 	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(controller.stateDir, &stat); err != nil {
+	free, err := controller.diskFree()
+	if err != nil {
 		return err
 	}
-	free := uint64(stat.Bavail) * uint64(stat.Bsize)
 	if free < minFreeBytes {
 		return fmt.Errorf("disk guard: %d bytes free, need %d", free, minFreeBytes)
 	}

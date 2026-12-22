@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Coordinator and remote runners over TLS with a shared token.
+- Exact-commit source delivery to runners without GitHub.
+- Job leases: lost runners are detected, jobs requeued, stale results refused.
+
 ## 0.0.1-alpha.1
 
 - Initial public alpha.

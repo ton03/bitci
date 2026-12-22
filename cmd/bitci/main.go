@@ -24,7 +24,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("use version, validate, plan, submit, worker, serve, start, stop, service, status, cancel, retry, recover, logs, doctor, mcp, stage-pr, stage-branch, or stage-main")
+		return fmt.Errorf("use version, validate, plan, submit, worker, serve, start, stop, service, status, cancel, retry, recover, logs, doctor, mcp, runner, stage-pr, stage-branch, or stage-main")
 	}
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -42,6 +42,9 @@ func run(args []string) error {
 	logLimit := flags.Int("tail", 80, "maximum log lines, capped at 80")
 	logCursor := flags.Int64("cursor", -1, "read log lines after this byte cursor")
 	search := flags.String("search", "", "log text to search")
+	listen := flags.String("listen", "", "private IP:port for remote runners (serve)")
+	joinFile := flags.String("join", "", "join file written by the coordinator (runner)")
+	runnerName := flags.String("name", "", "runner name, default host name (runner)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -73,6 +76,11 @@ func run(args []string) error {
 			*socketPath = bitci.DefaultSocketPath(*configPath, *stateDir)
 		}
 		return bitci.RunMCP(context.Background(), bitci.MCPOptions{SocketPath: *socketPath, AllowRuns: *allowRuns})
+	}
+	if command == "runner" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return bitci.RunRunner(ctx, bitci.RunnerOptions{JoinFile: *joinFile, StateDir: *stateDir, Name: *runnerName, Slots: *maxWorkers, Interval: *interval})
 	}
 	var controller *bitci.Controller
 	var err error
@@ -135,6 +143,7 @@ func run(args []string) error {
 	case "serve":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		controller.ClusterListen = *listen
 		return controller.Serve(ctx, *maxWorkers, *interval, *socketPath, *httpAddress)
 	case "status":
 		jobs, err := controller.Jobs()

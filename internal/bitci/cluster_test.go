@@ -1,0 +1,219 @@
+package bitci
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// clusterFixture is a coordinator with no local workers and one queued job
+// for the tip of a temporary repository.
+func clusterFixture(t *testing.T, run string, ttl time.Duration) (*Controller, *clusterServer, Job) {
+	t.Helper()
+	repository := t.TempDir()
+	git(t, repository, "init", "--quiet")
+	config := `{"version":1,"tasks":{"check":{"run":` + run + `}}}`
+	if err := os.WriteFile(filepath.Join(repository, "bitci.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repository, "add", "bitci.json")
+	git(t, repository, "-c", "user.name=BitCI", "-c", "user.email=bitci@example.test", "commit", "--quiet", "-m", "test: fixture")
+	sha := strings.TrimSpace(git(t, repository, "rev-parse", "HEAD"))
+	controller, err := Open(filepath.Join(repository, "bitci.json"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { controller.Close() })
+	controller.leaseTTL = ttl
+	jobs, err := controller.Submit([]string{"check"}, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := controller.listenCluster("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return controller, server, jobs[0]
+}
+
+func startRunner(t *testing.T, controller *Controller, name string) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	options := RunnerOptions{JoinFile: filepath.Join(controller.stateDir, "cluster", "join.json"), StateDir: t.TempDir(), Name: name, Slots: 1, Interval: 20 * time.Millisecond}
+	go func() { done <- RunRunner(ctx, options) }()
+	stopped := false
+	stop = func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func awaitJob(t *testing.T, controller *Controller, state string) Job {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		jobs, err := controller.Jobs()
+		if err != nil && !isSQLiteBusy(err) {
+			t.Fatal(err)
+		}
+		if err == nil && jobs[0].State == state {
+			return jobs[0]
+		}
+		if time.Now().After(deadline) {
+			log, _ := os.ReadFile(filepath.Join(controller.stateDir, "logs", "job-"+strconv.FormatInt(jobs[0].ID, 10)+".log"))
+			t.Fatalf("job = %+v, want %s\n%s", jobs[0], state, log)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func jobLog(t *testing.T, controller *Controller, id int64) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(controller.stateDir, "logs", "job-"+strconv.FormatInt(id, 10)+".log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestRunnerRunsExactCommitAndReturnsLog(t *testing.T) {
+	controller, _, job := clusterFixture(t, `["echo","from-runner"]`, 5*time.Second)
+	startRunner(t, controller, "second-host")
+	finished := awaitJob(t, controller, "passed")
+	if finished.Runner != "second-host" || finished.TestedSHA != job.Ref {
+		t.Fatalf("job = %+v", finished)
+	}
+	log := jobLog(t, controller, job.ID)
+	if !strings.Contains(log, "from-runner") || !strings.Contains(log, job.Ref) || !strings.Contains(log, "runner=second-host") {
+		t.Fatalf("log = %s", log)
+	}
+}
+
+func TestRunnerFailureIsNotRequeued(t *testing.T) {
+	controller, _, _ := clusterFixture(t, `["false"]`, 5*time.Second)
+	startRunner(t, controller, "second-host")
+	finished := awaitJob(t, controller, "failed")
+	if finished.ExitCode == nil || *finished.ExitCode != 1 {
+		t.Fatalf("job = %+v", finished)
+	}
+}
+
+func TestStoppedRunnerJobIsRequeuedAndStaleResultRejected(t *testing.T) {
+	// SHA jobs refuse shell scripts, so a plain sleep keeps the job running.
+	controller, _, job := clusterFixture(t, `["sleep","3"]`, 2*time.Second)
+	stop := startRunner(t, controller, "first-host")
+	awaitJob(t, controller, "running")
+	var lease string
+	if err := controller.db.QueryRow("SELECT lease_token FROM jobs WHERE id = ?", job.ID).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	awaitJob(t, controller, "queued")
+	if err := controller.remoteDone(doneRequest{ID: job.ID, Lease: lease, TestedSHA: job.Ref}); err != errLeaseLost {
+		t.Fatalf("stale result error = %v", err)
+	}
+	startRunner(t, controller, "next-host")
+	if finished := awaitJob(t, controller, "passed"); finished.Runner != "next-host" {
+		t.Fatalf("job = %+v", finished)
+	}
+
+}
+
+func TestSilentRunnerLeaseExpiresThenFailsAfterThreeRuns(t *testing.T) {
+	controller, _, job := clusterFixture(t, `["true"]`, 100*time.Millisecond)
+	for run := 1; run <= maxLostRuns; run++ {
+		claim, err := controller.claimRemote(context.Background(), claimRequest{Runner: "gone", Slots: 1})
+		if err != nil || claim == nil || claim.ID != job.ID {
+			t.Fatalf("run %d claim = %+v, %v", run, claim, err)
+		}
+		// A live lease blocks every other runner.
+		if again, err := controller.claimRemote(context.Background(), claimRequest{Runner: "other", Slots: 1}); err != nil || again != nil {
+			t.Fatalf("second claim = %+v, %v", again, err)
+		}
+		want := "queued"
+		if run == maxLostRuns {
+			want = "failed"
+		}
+		awaitJob(t, controller, want)
+	}
+}
+
+func TestClusterRejectsMissingTokenPushAndPublicAddress(t *testing.T) {
+	controller, server, job := clusterFixture(t, `["true"]`, time.Minute)
+	runner := &runnerClient{options: RunnerOptions{JoinFile: filepath.Join(controller.stateDir, "cluster", "join.json")}}
+	join, client, err := runner.connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controller.claimRemote(context.Background(), claimRequest{Runner: "host", Slots: 1}); err != nil {
+		t.Fatal(err)
+	}
+	source := join.URL + "/v1/git/" + strconv.FormatInt(job.ID, 10)
+	for _, check := range []struct {
+		path, token string
+		want        int
+	}{
+		{source + "/info/refs?service=git-upload-pack", "", http.StatusUnauthorized},
+		{source + "/info/refs?service=git-upload-pack", "wrong", http.StatusUnauthorized},
+		{source + "/info/refs?service=git-upload-pack", server.token, http.StatusOK},
+		{source + "/info/refs?service=git-receive-pack", server.token, http.StatusForbidden},
+		{source + "/HEAD", server.token, http.StatusForbidden},
+		{join.URL + "/v1/git/999/info/refs?service=git-upload-pack", server.token, http.StatusNotFound},
+	} {
+		request, _ := http.NewRequest(http.MethodGet, check.path, nil)
+		if check.token != "" {
+			request.Header.Set("Authorization", "Bearer "+check.token)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if response.StatusCode != check.want {
+			t.Errorf("%s = %d, want %d", strings.TrimPrefix(check.path, join.URL), response.StatusCode, check.want)
+		}
+	}
+	// A restart must keep existing join files working.
+	before, _ := os.ReadFile(filepath.Join(controller.stateDir, "cluster", "join.json"))
+	again, err := controller.listenCluster("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.listener.Close()
+	var first, second joinInfo
+	after, _ := os.ReadFile(filepath.Join(controller.stateDir, "cluster", "join.json"))
+	if json.Unmarshal(before, &first) != nil || json.Unmarshal(after, &second) != nil || first.CA != second.CA || first.Token != second.Token {
+		t.Error("restart changed the certificate or token")
+	}
+	for _, address := range []string{"0.0.0.0:0", "8.8.8.8:443", ":8443", "example.com:443"} {
+		if _, err := checkClusterAddress(address); err == nil {
+			t.Errorf("address %q was accepted", address)
+		}
+	}
+}

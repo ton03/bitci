@@ -2,7 +2,8 @@
 
 Small, local CI for a trusted development machine.
 
-BitCI runs only named tasks from `bitci.json`. It queues work, limits workers,
+BitCI runs only named tasks from `bitci.json`, on one machine or several of your
+own. It queues work, limits workers,
 leases shared resources, keeps capped logs, and records the tested Git SHA. It
 never accepts a shell command from a CLI, UI, or agent.
 
@@ -165,6 +166,35 @@ flags such as `sh -c` and `node -e` because they bypass path checks.
   "env": {"CI": "true"}
 }
 ```
+
+## Spread jobs across machines
+
+One machine is the coordinator. It holds the only queue. Other machines run
+`bitci runner`: they connect out, take one job at a time, fetch its exact commit
+from the coordinator, run it, and send the log and result back. No GitHub needed.
+
+```sh
+# coordinator: listen on one private or tailnet IP, never a public one
+bitci serve --listen <private-ip>:8788 --max-workers 2
+
+# copy <state-dir>/cluster/join.json to the other machine, then
+bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-workers 2
+```
+
+- Traffic is TLS 1.3 with a self-signed certificate that runners pin from
+  `join.json`. Every request needs the token in that file. Keep it private.
+- `join.json` stays valid across restarts. A new listen IP makes a new
+  certificate, so copy the file again then.
+- Only recorded-SHA jobs leave the coordinator. Submit from a clean tracked tree.
+- A runner holds a 60 second lease per job. It stops its own task after 30
+  seconds without a renewal. After 60 the coordinator queues the job again.
+  Three lost runs fail the job with exit 125. Stale results are refused. A
+  machine that sleeps mid-job may run for a moment after waking before it stops.
+- A job that fails on its own stays failed. Only lost or unrunnable runs requeue.
+- `--max-workers` and resource limits count per machine. `--max-workers 0` makes
+  the coordinator run nothing itself.
+- Trust: a runner executes whatever the coordinator sends. Anyone with the token
+  can read the source of running jobs and report results. Use your own machines.
 
 ## Keep it running on macOS
 

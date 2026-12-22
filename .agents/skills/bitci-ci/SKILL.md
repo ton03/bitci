@@ -21,6 +21,9 @@ fallback: validate, plan, submit, status, logs, cancel, and retry.
 `read_logs` returns capped complete lines, a cursor, and the job state. Pass its
 cursor to the next call. Use `tail_logs` for final context.
 
+With `serve --listen`, jobs may run on other machines. `status` shows `runner`.
+Do not start runners or copy `join.json` unless the user asks. Never print it.
+
 Cancel only queued work. Retry only after inspecting the failure. A retry runs
 the configured task and dependencies again.
 
