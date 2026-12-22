@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,9 @@ type RunnerOptions struct {
 	Name     string
 	Slots    int
 	Interval time.Duration
+	Labels   []string
+	// maxLoad overrides busyLoadPerCPU in tests, which run on busy machines.
+	maxLoad float64
 }
 
 type runnerClient struct {
@@ -63,6 +67,9 @@ func RunRunner(ctx context.Context, options RunnerOptions) error {
 	options.StateDir = stateDir
 	if options.Interval <= 0 {
 		options.Interval = time.Second
+	}
+	if options.maxLoad == 0 {
+		options.maxLoad = busyLoadPerCPU * float64(runtime.NumCPU())
 	}
 	client := &runnerClient{options: options, source: filepath.Join(stateDir, "source")}
 	if _, _, err := client.connect(); err != nil {
@@ -183,15 +190,22 @@ func (client *runnerClient) post(ctx context.Context, path string, input, output
 
 func (client *runnerClient) work(ctx context.Context, controller *Controller) error {
 	lastProblem := ""
+	labels := hostLabels(client.options.Labels)
 	for ctx.Err() == nil {
 		var job claimResponse
 		free, err := controller.diskFree()
 		if err != nil {
 			return err
 		}
-		status, err := client.post(ctx, "/v1/claim", claimRequest{Runner: client.options.Name, Slots: client.options.Slots, FreeBytes: free}, &job)
+		busy := loadAverage() > client.options.maxLoad
+		var status int
+		if !busy {
+			status, err = client.post(ctx, "/v1/claim", claimRequest{Runner: client.options.Name, Slots: client.options.Slots, FreeBytes: free, Labels: labels}, &job)
+		}
 		problem := ""
 		switch {
+		case busy:
+			problem = "machine is busy, not taking jobs"
 		case err != nil:
 			problem = "coordinator unreachable: " + err.Error()
 		case status == http.StatusOK:
@@ -334,8 +348,8 @@ func (client *runnerClient) queue(ctx context.Context, controller *Controller, j
 	if !ok || !isCheckoutSHA(job.Ref) || !filepath.IsLocal(filepath.Join(".", job.ConfigRelative)) {
 		return 0, fmt.Errorf("coordinator sent an invalid job")
 	}
-	// Dependencies already passed on the coordinator.
-	task.Needs = nil
+	// Dependencies passed and labels matched on the coordinator.
+	task.Needs, task.Requires = nil, nil
 	config := job.Config
 	config.Tasks = map[string]Task{job.Task: task}
 	if err := config.Validate(); err != nil {

@@ -52,8 +52,10 @@ type Controller struct {
 
 	// ClusterListen, when set, makes Serve accept remote runners on this address.
 	ClusterListen string
-	clusterMu     sync.Mutex
-	leaseTTL      time.Duration
+	// Labels are this machine's declared labels, on top of the detected ones.
+	Labels    []string
+	clusterMu sync.Mutex
+	leaseTTL  time.Duration
 }
 
 type Job struct {

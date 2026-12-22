@@ -54,9 +54,14 @@ func clusterFixture(t *testing.T, run string, ttl time.Duration) (*Controller, *
 
 func startRunner(t *testing.T, controller *Controller, name string) (stop func()) {
 	t.Helper()
+	return startLabeledRunner(t, controller, name, nil)
+}
+
+func startLabeledRunner(t *testing.T, controller *Controller, name string, labels []string) (stop func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	options := RunnerOptions{JoinFile: filepath.Join(controller.stateDir, "cluster", "join.json"), StateDir: t.TempDir(), Name: name, Slots: 1, Interval: 20 * time.Millisecond}
+	options := RunnerOptions{JoinFile: filepath.Join(controller.stateDir, "cluster", "join.json"), StateDir: t.TempDir(), Name: name, Slots: 1, Interval: 20 * time.Millisecond, Labels: labels, maxLoad: 1e9}
 	go func() { done <- RunRunner(ctx, options) }()
 	stopped := false
 	stop = func() {
@@ -214,6 +219,37 @@ func TestClusterRejectsMissingTokenPushAndPublicAddress(t *testing.T) {
 	for _, address := range []string{"0.0.0.0:0", "8.8.8.8:443", ":8443", "example.com:443"} {
 		if _, err := checkClusterAddress(address); err == nil {
 			t.Errorf("address %q was accepted", address)
+		}
+	}
+}
+
+func TestRequiredLabelsChooseTheMachine(t *testing.T) {
+	controller, _, job := clusterFixture(t, `["true"],"requires":["browser"]`, time.Minute)
+	if claim, err := controller.claimRemote(context.Background(), claimRequest{Runner: "plain", Slots: 1, Labels: []string{"linux"}}); err != nil || claim != nil {
+		t.Fatalf("claim without label = %+v, %v", claim, err)
+	}
+	if ran, err := controller.RunOnce(context.Background(), 1); err != nil || ran {
+		t.Fatalf("local claim without label = %v, %v", ran, err)
+	}
+	stop := startLabeledRunner(t, controller, "with-browser", []string{"browser"})
+	defer stop()
+	if finished := awaitJob(t, controller, "passed"); finished.ID != job.ID || finished.Runner != "with-browser" {
+		t.Fatalf("job = %+v", finished)
+	}
+}
+
+func TestLabelAndLoadParsing(t *testing.T) {
+	if _, err := ParseLabels("browser,gpu-1"); err != nil {
+		t.Error(err)
+	}
+	for _, list := range []string{"Browser", "a,,b", "a b"} {
+		if _, err := ParseLabels(list); err == nil {
+			t.Errorf("labels %q were accepted", list)
+		}
+	}
+	for value, want := range map[string]float64{"{ 2.50 1.00 0.50 }\n": 2.5, "0.25 0.10 0.05 1/100 42\n": 0.25, "": 0} {
+		if got := parseLoad(value); got != want {
+			t.Errorf("parseLoad(%q) = %v, want %v", value, got, want)
 		}
 	}
 }

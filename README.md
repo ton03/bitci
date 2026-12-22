@@ -190,6 +190,12 @@ bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-wor
   seconds without a renewal. After 60 the coordinator queues the job again.
   Three lost runs fail the job with exit 125. Stale results are refused. A
   machine that sleeps mid-job may run for a moment after waking before it stops.
+- A task may list `"requires": ["linux", "docker"]`. A machine takes it only if
+  it has every label. OS (`darwin`, `linux`), architecture (`arm64`, `amd64`),
+  and `docker` are detected. Add others with `--labels browser` on `serve` or
+  `runner`. A job no machine can take stays queued.
+- A runner takes no new job while its load is above 1.5 per CPU, or its free
+  disk is under `min_free_bytes`.
 - A job that fails on its own stays failed. Only lost or unrunnable runs requeue.
 - `--max-workers` and resource limits count per machine. `--max-workers 0` makes
   the coordinator run nothing itself.

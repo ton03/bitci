@@ -14,6 +14,7 @@ type runnerHost struct {
 	Name      string
 	Slots     int
 	FreeBytes uint64
+	Labels    []string
 }
 
 func (controller *Controller) claim(maxWorkers int) (Job, bool, error) {
@@ -73,6 +74,15 @@ func (controller *Controller) claimFor(ctx context.Context, host runnerHost) (Jo
 			}
 			changed = true
 			continue
+		}
+		if len(task.Requires) > 0 {
+			labels := host.Labels
+			if host.Name == "" {
+				labels = hostLabels(controller.Labels)
+			}
+			if !hasLabels(labels, task.Requires) {
+				continue
+			}
 		}
 		if host.Name == "" {
 			if err := controller.diskOK(config.MinFreeBytes); err != nil {

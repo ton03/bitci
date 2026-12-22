@@ -45,6 +45,7 @@ func run(args []string) error {
 	listen := flags.String("listen", "", "private IP:port for remote runners (serve)")
 	joinFile := flags.String("join", "", "join file written by the coordinator (runner)")
 	runnerName := flags.String("name", "", "runner name, default host name (runner)")
+	labelList := flags.String("labels", "", "comma-separated labels this machine offers, for example browser")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -77,13 +78,16 @@ func run(args []string) error {
 		}
 		return bitci.RunMCP(context.Background(), bitci.MCPOptions{SocketPath: *socketPath, AllowRuns: *allowRuns})
 	}
+	labels, err := bitci.ParseLabels(*labelList)
+	if err != nil {
+		return err
+	}
 	if command == "runner" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return bitci.RunRunner(ctx, bitci.RunnerOptions{JoinFile: *joinFile, StateDir: *stateDir, Name: *runnerName, Slots: *maxWorkers, Interval: *interval})
+		return bitci.RunRunner(ctx, bitci.RunnerOptions{JoinFile: *joinFile, StateDir: *stateDir, Name: *runnerName, Slots: *maxWorkers, Interval: *interval, Labels: labels})
 	}
 	var controller *bitci.Controller
-	var err error
 	if command == "status" {
 		controller, err = bitci.OpenState(*configPath, *stateDir)
 	} else {
@@ -144,6 +148,7 @@ func run(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		controller.ClusterListen = *listen
+		controller.Labels = labels
 		return controller.Serve(ctx, *maxWorkers, *interval, *socketPath, *httpAddress)
 	case "status":
 		jobs, err := controller.Jobs()

@@ -45,9 +45,10 @@ type joinInfo struct {
 }
 
 type claimRequest struct {
-	Runner    string `json:"runner"`
-	Slots     int    `json:"slots"`
-	FreeBytes uint64 `json:"free_bytes"`
+	Runner    string   `json:"runner"`
+	Slots     int      `json:"slots"`
+	FreeBytes uint64   `json:"free_bytes"`
+	Labels    []string `json:"labels"`
 }
 
 type claimResponse struct {
@@ -362,7 +363,7 @@ func (controller *Controller) claimRemote(ctx context.Context, request claimRequ
 	}
 	controller.clusterMu.Lock()
 	defer controller.clusterMu.Unlock()
-	job, claimed, err := controller.claimFor(ctx, runnerHost{Name: request.Runner, Slots: request.Slots, FreeBytes: request.FreeBytes})
+	job, claimed, err := controller.claimFor(ctx, runnerHost{Name: request.Runner, Slots: request.Slots, FreeBytes: request.FreeBytes, Labels: request.Labels})
 	if err != nil || !claimed {
 		return nil, err
 	}

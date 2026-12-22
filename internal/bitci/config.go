@@ -29,6 +29,7 @@ type Task struct {
 	Paths      []string          `json:"paths"`
 	Timeout    int               `json:"timeout_seconds"`
 	MaxRetries int               `json:"max_retries"`
+	Requires   []string          `json:"requires,omitempty"`
 }
 
 func LoadConfig(filename string) (Config, error) {
@@ -102,6 +103,11 @@ func (config Config) Validate() error {
 		for _, need := range task.Needs {
 			if _, ok := config.Tasks[need]; !ok {
 				return fmt.Errorf("task %q needs unknown task %q", name, need)
+			}
+		}
+		for _, label := range task.Requires {
+			if !validLabel(label) {
+				return fmt.Errorf("task %q has invalid required label %q", name, label)
 			}
 		}
 		resources := map[string]bool{}
