@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -290,6 +291,15 @@ func TestShardsSplitAcrossRunnersAndGateDependents(t *testing.T) {
 	}
 	if log := jobLog(t, controller, jobs[1].ID); !strings.Contains(log, "BITCI_SHARD=2\n") || !strings.Contains(log, "BITCI_SHARDS=2\n") || !strings.Contains(log, "/cache/mod\n") {
 		t.Errorf("log = %s", log)
+	}
+	page, err := controller.dashboardData(time.Now())
+	if err != nil || len(page.Machines) != 2 || page.Machines[1].Name != "one" || page.Machines[1].Status != "online" {
+		t.Fatalf("machines = %+v, %v", page.Machines, err)
+	}
+	response := httptest.NewRecorder()
+	controller.DashboardHandler().ServeHTTP(response, httptest.NewRequest("GET", "/", nil))
+	if body := response.Body.String(); !strings.Contains(body, "<td>one</td>") || !strings.Contains(body, "split · shard 2") {
+		t.Errorf("dashboard = %s", body)
 	}
 }
 

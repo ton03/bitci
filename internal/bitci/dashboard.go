@@ -14,6 +14,7 @@ import (
 
 type dashboardPage struct {
 	Now            time.Time
+	Machines       []machine
 	Jobs           []dashboardJob
 	Counts         []dashboardCount
 	PassedLastWeek int
@@ -144,6 +145,10 @@ func (controller *Controller) dashboardData(now time.Time) (dashboardPage, error
 	} else {
 		page.AveragePassed = "—"
 	}
+	page.Machines, err = controller.machines(now, jobs)
+	if err != nil {
+		return dashboardPage{}, err
+	}
 	free, err := controller.diskFree()
 	if err != nil {
 		return dashboardPage{}, err
@@ -159,7 +164,7 @@ func (controller *Controller) resourceUsage() ([]resourceUsage, error) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	rows, err := controller.db.Query("SELECT resource, COUNT(*) FROM leases GROUP BY resource")
+	rows, err := controller.db.Query("SELECT resource, COUNT(*) FROM leases LEFT JOIN jobs ON jobs.id = leases.job_id WHERE COALESCE(jobs.runner, '') = '' GROUP BY resource")
 	if err != nil {
 		return nil, err
 	}
@@ -236,4 +241,5 @@ var dashboardTemplate = template.Must(template.New("dashboard").Parse(`<!doctype
 :root{color-scheme:dark;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#101418;color:#e8edf2}*{box-sizing:border-box}body{margin:0;padding:32px;max-width:1440px}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid #34404a;padding-bottom:20px}h1{font:600 24px system-ui;margin:0}h2{font:600 15px system-ui;margin:0 0 12px}.muted{color:#9aa6b2;font-size:13px}.summary{display:flex;gap:24px;padding:20px 0;border-bottom:1px solid #34404a}.count{font:600 18px system-ui}.state{font-size:12px;color:#9aa6b2;text-transform:uppercase}.passed{color:#61d095}.failed{color:#ff8075}.running{color:#7ea8ff}.queued{color:#e4b965}section{margin-top:28px}table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;color:#9aa6b2;font-weight:500;border-bottom:1px solid #34404a;padding:8px}td{border-bottom:1px solid #263039;padding:10px 8px;vertical-align:top}.num{font-variant-numeric:tabular-nums;white-space:nowrap}.sha{max-width:170px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:bottom}a{color:#9fc1ff}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#151c22;border:1px solid #34404a;padding:16px;line-height:1.45}@media(max-width:760px){body{padding:18px}header{display:block}.summary{gap:14px;overflow:auto}table{min-width:980px;display:block;overflow:auto}}
 </style></head><body><header><h1>BitCI</h1><span class="muted">local dashboard · refreshes every 3s · {{.Now.Format "15:04:05 UTC"}}</span></header>
 <div class="summary">{{range .Counts}}<div><div class="count {{.State}} num">{{.Count}}</div><div class="state">{{.State}}</div></div>{{end}}<div><div class="count num">{{.AveragePassed}}</div><div class="state">avg passed · 7d ({{.PassedLastWeek}})</div></div><div><div class="count num">{{.DiskFree}}</div><div class="state">disk free · guard {{.DiskGuard}}</div></div>{{range .Resources}}<div><div class="count num">{{.InUse}}/{{.Limit}}</div><div class="state">resource · {{.Name}}</div></div>{{end}}</div>
-<section><h2>Recent jobs</h2><table><thead><tr><th>Job</th><th>State</th><th>Stage</th><th>Submitted ref</th><th>Tested SHA</th><th>Queue wait</th><th>Stage duration</th><th>Timeout</th><th>Resources</th><th>Log</th></tr></thead><tbody>{{range .Jobs}}<tr><td class="num">{{.ID}}</td><td><span class="{{.State}}">{{.State}}</span></td><td>{{.Task}}</td><td><span class="sha" title="{{.SubmittedRef}}">{{if .SubmittedRef}}{{.SubmittedRef}}{{else}}—{{end}}</span></td><td><span class="sha" title="{{.TestedSHA}}">{{if .TestedSHA}}{{.TestedSHA}}{{else}}—{{end}}</span></td><td class="num">{{.QueueWait}}</td><td class="num">{{.StageDuration}}</td><td class="num">{{.Timeout}}</td><td>{{.Resources}}</td><td>{{if .LogPath}}<a href="/jobs/{{.ID}}/logs">last 80 lines</a>{{else}}—{{end}}</td></tr>{{else}}<tr><td colspan="10" class="muted">No jobs yet. Submit configured task IDs from the CLI or MCP.</td></tr>{{end}}</tbody></table></section></body></html>`))
+<section><h2>Machines</h2><table><thead><tr><th>Machine</th><th>Status</th><th>Last seen</th><th>Labels</th><th>Running</th><th>Slots</th><th>Disk free</th></tr></thead><tbody>{{range .Machines}}<tr><td>{{.Name}}</td><td>{{.Status}}</td><td class="num">{{.Seen}}</td><td>{{.Labels}}</td><td>{{range .Running}}<div>{{.}}</div>{{else}}—{{end}}</td><td class="num">{{if .Slots}}{{.Slots}}{{else}}—{{end}}</td><td class="num">{{if .DiskFree}}{{.DiskFree}}{{else}}—{{end}}</td></tr>{{end}}</tbody></table></section>
+<section><h2>Recent jobs</h2><table><thead><tr><th>Job</th><th>State</th><th>Stage</th><th>Machine</th><th>Submitted ref</th><th>Tested SHA</th><th>Queue wait</th><th>Stage duration</th><th>Timeout</th><th>Resources</th><th>Log</th></tr></thead><tbody>{{range .Jobs}}<tr><td class="num">{{.ID}}</td><td><span class="{{.State}}">{{.State}}</span></td><td>{{.Task}}{{if .Shard}} · shard {{.Shard}}{{end}}</td><td>{{if .Runner}}{{.Runner}}{{else if .StartedAt}}coordinator{{else}}—{{end}}</td><td><span class="sha" title="{{.SubmittedRef}}">{{if .SubmittedRef}}{{.SubmittedRef}}{{else}}—{{end}}</span></td><td><span class="sha" title="{{.TestedSHA}}">{{if .TestedSHA}}{{.TestedSHA}}{{else}}—{{end}}</span></td><td class="num">{{.QueueWait}}</td><td class="num">{{.StageDuration}}</td><td class="num">{{.Timeout}}</td><td>{{.Resources}}</td><td>{{if .LogPath}}<a href="/jobs/{{.ID}}/logs">last 80 lines</a>{{else}}—{{end}}</td></tr>{{else}}<tr><td colspan="11" class="muted">No jobs yet. Submit configured task IDs from the CLI or MCP.</td></tr>{{end}}</tbody></table></section></body></html>`))

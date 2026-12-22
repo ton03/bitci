@@ -99,6 +99,9 @@ every three seconds and shows job state, tested SHA, timing, resource leases,
 disk space, capped logs, and the average duration of passing jobs in seven days.
 The dashboard only accepts the loopback address. It has no task controls.
 
+It also lists every machine that has asked for work (online, busy or offline, with
+its labels, slots, free disk and running jobs) and the machine that ran each job.
+
 ## How it works
 
 ```text

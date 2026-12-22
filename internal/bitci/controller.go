@@ -248,6 +248,7 @@ func (controller *Controller) configSnapshot() Config {
 
 func (controller *Controller) migrate() error {
 	_, err := controller.db.Exec(`
+		CREATE TABLE IF NOT EXISTS runners (name TEXT PRIMARY KEY, labels TEXT NOT NULL, slots INTEGER NOT NULL, free_bytes INTEGER NOT NULL, busy INTEGER NOT NULL, seen INTEGER NOT NULL);
 		CREATE TABLE IF NOT EXISTS watches (branch TEXT PRIMARY KEY, sha TEXT NOT NULL, batch TEXT NOT NULL, reported INTEGER NOT NULL);
 		CREATE TABLE IF NOT EXISTS jobs (
 			id INTEGER PRIMARY KEY,

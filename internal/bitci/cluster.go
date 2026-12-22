@@ -49,6 +49,8 @@ type claimRequest struct {
 	Slots     int      `json:"slots"`
 	FreeBytes uint64   `json:"free_bytes"`
 	Labels    []string `json:"labels"`
+	// Busy means the machine is too loaded to take a job right now.
+	Busy bool `json:"busy,omitempty"`
 }
 
 type claimResponse struct {
@@ -365,6 +367,9 @@ func (controller *Controller) claimRemote(ctx context.Context, request claimRequ
 	}
 	controller.clusterMu.Lock()
 	defer controller.clusterMu.Unlock()
+	if err := controller.seeRunner(request); err != nil || request.Busy {
+		return nil, err
+	}
 	job, claimed, err := controller.claimFor(ctx, runnerHost{Name: request.Runner, Slots: request.Slots, FreeBytes: request.FreeBytes, Labels: request.Labels})
 	if err != nil || !claimed {
 		return nil, err
@@ -426,6 +431,9 @@ func (controller *Controller) beat(request beatRequest) (beatResponse, error) {
 		received += int64(len(request.Log))
 	}
 	_, err = controller.db.Exec("UPDATE jobs SET log_received = ?, lease_expires = ? WHERE id = ?", received, time.Now().Add(controller.ttl()).UnixMilli(), request.ID)
+	if err == nil {
+		_, err = controller.db.Exec("UPDATE runners SET seen = ? WHERE name = (SELECT runner FROM jobs WHERE id = ?)", time.Now().UnixMilli(), request.ID)
+	}
 	return beatResponse{Offset: received, Cancel: controller.cancelRequested(request.ID)}, err
 }
 

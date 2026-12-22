@@ -7,6 +7,7 @@
 - Task `requires` labels, per-machine slots and resource limits, load guard.
 - `runner-start` user service for macOS (launchd) and Linux (systemd).
 - Task `shards`, a per-machine `BITCI_CACHE_DIR`, and cancel for running jobs.
+- Dashboard shows machines, the job each one runs, and which machine ran a job.
 - `serve --watch` runs branches without GitHub Actions, cancels superseded work, and can post commit statuses.
 - Job leases: lost runners are detected, jobs requeued, stale results refused.
 

@@ -202,9 +202,7 @@ func (client *runnerClient) work(ctx context.Context, controller *Controller) er
 		}
 		busy := loadAverage() > client.options.maxLoad
 		var status int
-		if !busy {
-			status, err = client.post(ctx, "/v1/claim", claimRequest{Runner: client.options.Name, Slots: client.options.Slots, FreeBytes: free, Labels: labels}, &job)
-		}
+		status, err = client.post(ctx, "/v1/claim", claimRequest{Runner: client.options.Name, Slots: client.options.Slots, FreeBytes: free, Labels: labels, Busy: busy}, &job)
 		problem := ""
 		switch {
 		case busy:
