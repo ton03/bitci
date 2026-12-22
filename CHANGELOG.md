@@ -10,6 +10,7 @@
 - Dashboard shows machines, the job each one runs, and which machine ran a job.
 - `serve --watch` runs branches without GitHub Actions, cancels superseded work, and can post commit statuses.
 - Job leases: lost runners are detected, jobs requeued, stale results refused.
+- Stopping `serve` requeues running commit jobs instead of failing them.
 
 ## 0.0.1-alpha.1
 

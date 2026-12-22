@@ -4842,7 +4842,7 @@ func TestServeWaitsForRunningJobCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored[0].State != "failed" {
+	if stored[0].State != "queued" {
 		t.Fatalf("job state after serve shutdown = %q", stored[0].State)
 	}
 	if _, err := os.Lstat(filepath.Join(controller.stateDir, "worktrees", fmt.Sprintf("job-%d", jobs[0].ID))); !os.IsNotExist(err) {

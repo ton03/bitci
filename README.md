@@ -206,6 +206,7 @@ bitci runner --join join.json --state-dir ~/bitci-runner --name laptop --max-wor
   from a task's `env`, for example `"GOMODCACHE": "${BITCI_CACHE_DIR}/go"`;
   `prepare` sees those variables too. BitCI never prunes it.
 - `bitci cancel JOB` also stops a running job, on any machine.
+- Stopping `serve` or a runner puts running commit jobs back in the queue.
 - Only a lost machine or a run that could not start is retried, at most three
   times. A job that fails on its own stays failed.
 - `--max-workers` and resource limits count per machine. `--max-workers 0` makes
@@ -242,6 +243,10 @@ Linux. It records your current `PATH`. On WSL, enable systemd in
 `/etc/wsl.conf`, and run `loginctl enable-linger` so the runner survives logout.
 WSL itself stops when Windows shuts it down; the coordinator then requeues its
 jobs.
+
+On macOS, if a runner logs `no route to host` while the network is fine, check
+System Settings > Privacy & Security > Local Network. A runner started over SSH
+can lose that access when the session ends.
 
 ## Keep it running on macOS
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,7 @@ type Controller struct {
 	stageGate      chan struct{}
 	recoveryMu     sync.Mutex
 	recovered      bool
+	serving        atomic.Bool
 	activeMu       sync.Mutex
 	activeJobs     map[int64]struct{}
 	retryMu        sync.Mutex

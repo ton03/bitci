@@ -43,6 +43,7 @@ func (controller *Controller) runOnce(ctx context.Context, maxWorkers int) (bool
 	}
 	endActive := controller.markActive(job.ID)
 	defer endActive()
+	shutdown := ctx
 	ctx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
 	go controller.watchCancel(ctx, cancelJob, job.ID)
@@ -75,7 +76,7 @@ func (controller *Controller) runOnce(ctx context.Context, maxWorkers int) (bool
 				cleanupPending = true
 			}
 			logFile.Close()
-			return true, controller.finish(job, 126, cleanupPending)
+			return true, controller.end(shutdown, job, 126, cleanupPending)
 		}
 		worktreeRoot = filepath.Join(controller.stateDir, "worktrees", fmt.Sprintf("job-%d", job.ID))
 		expectedOwner = jobCheckoutOwner(job)
@@ -149,5 +150,21 @@ func (controller *Controller) runOnce(ctx context.Context, maxWorkers int) (bool
 	if err := logFile.Close(); err != nil && code == 0 {
 		code = 127
 	}
-	return true, controller.finish(job, code, cleanupPending)
+	return true, controller.end(shutdown, job, code, cleanupPending)
+}
+
+// end records a result. A run cut short because serve is stopping says nothing
+// about the commit, so a commit job goes back to the queue. A job on the
+// working tree fails: the files may differ on the next run.
+func (controller *Controller) end(shutdown context.Context, job Job, code int, cleanupPending bool) error {
+	if code == 0 || cleanupPending || !isCheckoutSHA(job.Ref) || !controller.serving.Load() || shutdown.Err() == nil || controller.cancelRequested(job.ID) {
+		return controller.finish(job, code, cleanupPending)
+	}
+	controller.clusterMu.Lock()
+	defer controller.clusterMu.Unlock()
+	var lostRuns int
+	if err := controller.db.QueryRow("SELECT lost_runs FROM jobs WHERE id = ?", job.ID).Scan(&lostRuns); err != nil {
+		return err
+	}
+	return controller.loseRun(job, lostRuns)
 }

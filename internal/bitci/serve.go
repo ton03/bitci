@@ -25,6 +25,8 @@ func (controller *Controller) Serve(ctx context.Context, maxWorkers int, interva
 		return err
 	}
 	defer release()
+	controller.serving.Store(true)
+	defer controller.serving.Store(false)
 	listener, err := controller.Listen(socketPath)
 	if err != nil {
 		return err
