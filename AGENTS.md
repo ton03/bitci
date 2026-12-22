@@ -6,6 +6,7 @@ local logs, private repository details, personal paths, or planning notes.
 ## Build
 
 - Keep one Go binary in `cmd/bitci` and controller code in `internal/bitci`.
+- Keep one concern per file in `internal/bitci`.
 - Keep dependencies small. Prefer Go standard library.
 - Use strict `bitci.json` config and configured task IDs only.
 - Never add arbitrary shell command input to CLI, UI, watcher, or agent tools.

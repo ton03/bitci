@@ -131,8 +131,8 @@ human CLI --> local queue and logs
 - BitCI keeps each recorded SHA reachable with a private Git ref until its batch finishes.
 - `status`, `logs`, `cancel`, and `retry` inspect or control the queue.
 
-`max_retries` caps manual reruns for that task. BitCI never retries jobs
-automatically. Status records each attempt, prior exit code, queue wait,
+`max_retries` caps manual reruns for that task. BitCI never reruns a failed task
+by itself. Status records each attempt, prior exit code, queue wait,
 duration, and terminal result.
 
 `cancel` stops queued and running work. Retry only after reading logs. Never print
