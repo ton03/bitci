@@ -244,6 +244,20 @@ Linux. It records your current `PATH`. On WSL, enable systemd in
 WSL itself stops when Windows shuts it down; the coordinator then requeues its
 jobs.
 
+WSL also does not start by itself after Windows restarts. To start it before
+anyone signs in, run this once in an Administrator PowerShell:
+
+```powershell
+Register-ScheduledTask -TaskName wsl-boot `
+  -Action (New-ScheduledTaskAction -Execute wsl.exe -Argument '--exec sleep infinity') `
+  -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+  -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)) `
+  -Principal (New-ScheduledTaskPrincipal -UserId (whoami) -LogonType S4U)
+```
+
+Also stop the machine from sleeping. A VPN on a runner or coordinator can block
+tailnet traffic; a LAN address works if the VPN allows local network access.
+
 On macOS, if a runner logs `no route to host` while the network is fine, check
 System Settings > Privacy & Security > Local Network. A runner started over SSH
 can lose that access when the session ends.
